@@ -1,0 +1,159 @@
+name: Build Stickman PS3
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container:
+      image: humbertodias/ps3dev-psl1ght
+    steps:
+      - name: Build PKG
+        run: |
+          mkdir -p source
+          cat << 'EOF' > Makefile
+          TITLE := Stickman Drive
+          APPID := STKM30001
+          CONTENTID := UP0001-$(APPID)_00-0000000000000000
+          PKGFILENAME := StickmanDrive_PS3.pkg
+          TARGET := StickmanDrive
+          BUILD := build
+          SOURCES := source
+          LIBS := -lrsx -lgcm_sys -lio -lsysutil -lsysmodule -lm
+          CFLAGS := -O3 -Wall -mcpu=cell -I$(PSL1GHT)/ppu/include -I$(PORTLIBS)/include
+          LDFLAGS := -L$(PSL1GHT)/ppu/lib -L$(PORTLIBS)/lib
+          CFILES := $(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.c)))
+          OFILES := $(CFILES:.c=.o)
+          export VPATH := $(foreach dir,$(SOURCES),$(CURDIR)/$(dir))
+          export DEPSDIR := $(foreach dir,$(SOURCES),$(CURDIR)/$(BUILD))
+          all: $(BUILD)/$(TARGET).self pkg
+          $(BUILD)/$(TARGET).self: $(BUILD)/$(TARGET).elf
+          	@ppu-strip $< -o $(BUILD)/$(TARGET).stripped.elf
+          	@make_self_npdrm $(BUILD)/$(TARGET).stripped.elf $@ $(CONTENTID)
+          $(BUILD)/$(TARGET).elf: $(addprefix $(BUILD)/,$(OFILES))
+          	@mkdir -p $(BUILD)
+          	@ppu-gcc $(LDFLAGS) $^ $(LIBS) -o $@
+          $(BUILD)/%.o: %.c
+          	@mkdir -p $(BUILD)
+          	@ppu-gcc $(CFLAGS) -c $< -o $@
+          icon:
+          	@python3 -c 'import struct,zlib;w,h=320,176;raw=b"".join([b"\x00"+b"".join([b"\xff\x33\x00\xff" if 130<x<190 and 40<y<130 else b"\x15\x1a\x25\xff" for x in range(w)]) for y in range(h)]);c=lambda t,d:struct.pack(">I",len(d))+t+d+struct.pack(">I",zlib.crc32(t+d)&0xffffffff);open("ICON0.PNG","wb").write(b"\x89PNG\r\n\x1a\n"+c(b"IHDR",struct.pack(">IIBBBBB",w,h,8,6,0,0,0))+c(b"IDAT",zlib.compress(raw))+c(b"IEND",b""))'
+          pkg: icon $(BUILD)/$(TARGET).self
+          	@mkdir -p $(BUILD)/pkg/USRDIR
+          	@cp ICON0.PNG $(BUILD)/pkg/ICON0.PNG
+          	@cp $(BUILD)/$(TARGET).self $(BUILD)/pkg/USRDIR/EBOOT.BIN
+          	@sfo.py --title "$(TITLE)" --appid "$(APPID)" -f $(PSL1GHT)/bin/sfo.xml $(BUILD)/pkg/PARAM.SFO
+          	@pkg.py --contentid $(CONTENTID) $(BUILD)/pkg/ $(PKGFILENAME)
+          EOF
+          cat << 'EOF' > source/main.c
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include <string.h>
+          #include <math.h>
+          #include <rsx/rsx.h>
+          #include <rsx/gcm_sys.h>
+          #include <io/pad.h>
+          #include <sysutil/sysutil.h>
+          #define MAX_BUFFERS 2
+          #define MAX_BULLETS 40
+          #define MAX_ENEMIES 15
+          gcmContextData *context;
+          void *host_addr;
+          u32 fb_width, fb_height, *buffer[MAX_BUFFERS], offset[MAX_BUFFERS], curr_fb = 0;
+          enum { STATE_MENU, STATE_PLAYING };
+          int game_state = STATE_MENU, menu_selection = 0, current_map = 0;
+          typedef struct { float x, y, z, angle, speed; int in_car, weapon, hp, score; } Player;
+          Player p1 = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0, 0, 100, 0};
+          float car_x = 8.0f, car_z = 8.0f, car_angle = 0.0f, car_speed = 0.0f;
+          typedef struct { float x, y, z, vx, vz; int active, type; } Bullet;
+          typedef struct { float x, z; int hp, active; } Enemy;
+          Bullet bullets[MAX_BULLETS];
+          Enemy enemies[MAX_ENEMIES];
+          void init_video() {
+              host_addr = memalign(1024 * 1024, 1024 * 1024 * 16);
+              context = rsxInit(0x10000, 1024 * 1024 * 16, host_addr);
+              videoState state; videoGetState(0, 0, &state);
+              videoResolution res; videoGetResolution(state.displayMode.resolution, &res);
+              fb_width = res.width; fb_height = res.height;
+              videoConfiguration vconfig; memset(&vconfig, 0, sizeof(videoConfiguration));
+              vconfig.resolution = state.displayMode.resolution;
+              vconfig.format = VIDEO_BUFFER_FORMAT_XRGB; vconfig.pitch = fb_width * 4;
+              videoConfigure(0, &vconfig, NULL, 0); videoSetFlipMode(VIDEO_FLIP_VSYNC);
+              for (int i = 0; i < MAX_BUFFERS; i++) {
+                  buffer[i] = rsxMemalign(64, fb_width * fb_height * 4);
+                  rsxAddressToOffset(buffer[i], &offset[i]);
+                  gcmSetDisplayBuffer(i, offset[i], fb_width * 4, fb_width, fb_height);
+              }
+          }
+          void flip() { gcmSetFlip(context, curr_fb); rsxFlushBuffer(context); gcmSetWaitFlip(context); curr_fb = (curr_fb + 1) % MAX_BUFFERS; }
+          void draw_rect(int x, int y, int w, int h, u32 color) {
+              if (x < 0) { w += x; x = 0; } if (y < 0) { h += y; y = 0; }
+              if (x + w > fb_width) w = fb_width - x; if (y + h > fb_height) h = fb_height - y;
+              if (w <= 0 || h <= 0) return;
+              u32 *fb = buffer[curr_fb];
+              for (int py = y; py < y + h; py++) { u32 *row = fb + py * fb_width + x; for (int px = 0; px < w; px++) row[px] = color; }
+          }
+          void draw_line(int x0, int y0, int x1, int y1, int thickness, u32 color) {
+              int dx = abs(x1 - x0), sx = x0 < x1 ? 1 : -1, dy = -abs(y1 - y0), sy = y0 < y1 ? 1 : -1, err = dx + dy, e2;
+              while (1) {
+                  draw_rect(x0 - thickness/2, y0 - thickness/2, thickness, thickness, color);
+                  if (x0 == x1 && y0 == y1) break;
+                  e2 = 2 * err; if (e2 >= dy) { err += dy; x0 += sx; } if (e2 <= dx) { err += dx; y0 += sy; }
+              }
+          }
+          int project_3d(float wx, float wy, float wz, int *sx, int *sy, float *scale_out) {
+              float dx = wx - p1.x, dz = wz - p1.z, cos_a = cosf(-p1.angle), sin_a = sinf(-p1.angle);
+              float rx = dx * cos_a - dz * sin_a, rz = dx * sin_a + dz * cos_a;
+              rz += (p1.in_car ? 14.0f : 9.0f); float ry = wy - (p1.in_car ? 4.5f : 3.2f);
+              if (rz <= 0.5f) return 0;
+              float fov = fb_height * 0.85f;
+              *sx = (fb_width / 2) + (int)((rx * fov) / rz); *sy = (fb_height / 2) - (int)((ry * fov) / rz);
+              *scale_out = fov / rz; return 1;
+          }
+          void draw_stickman(float x, float y, float z, u32 color, int has_weapon, int weapon_type, float anim_phase) {
+              int hx, hy, nx, ny, px, py, lhx, lhy, rhx, rhy, lfx, lfy, rfx, rfy;
+              float sc, swing = sinf(anim_phase) * 0.4f;
+              if (!project_3d(x, y + 2.2f, z, &hx, &hy, &sc)) return;
+              project_3d(x, y + 1.7f, z, &nx, &ny, &sc); project_3d(x, y + 0.9f, z, &px, &py, &sc);
+              project_3d(x - 0.5f, y + 1.1f, z + swing, &lhx, &lhy, &sc); project_3d(x + 0.5f, y + 1.1f, z - swing, &rhx, &rhy, &sc);
+              project_3d(x - 0.35f, y, z - swing, &lfx, &lfy, &sc); project_3d(x + 0.35f, y, z + swing, &rfx, &rfy, &sc);
+              int thick = (int)(sc * 0.14f); if (thick < 2) thick = 2;
+              int head_r = (int)(sc * 0.28f); if (head_r < 4) head_r = 4;
+              draw_rect(hx - head_r, hy - head_r, head_r * 2, head_r * 2, color);
+              draw_line(nx, ny, px, py, thick, color); draw_line(nx, ny, lhx, lhy, thick, color);
+              draw_line(nx, ny, rhx, rhy, thick, color); draw_line(px, py, lfx, lfy, thick, color); draw_line(px, py, rfx, rfy, thick, color);
+              if (has_weapon) {
+                  u32 w_col = (weapon_type == 0) ? 0xCCCCCC : (weapon_type == 1 ? 0x333333 : 0x225522);
+                  int w_len = (weapon_type == 0) ? (int)(sc * 0.4f) : (int)(sc * 0.8f);
+                  draw_rect(rhx, rhy - thick/2, w_len, thick + 2, w_col);
+              }
+          }
+          void draw_car(float x, float z) {
+              int sx, sy; float sc; if (!project_3d(x, 0.8f, z, &sx, &sy, &sc)) return;
+              int w = (int)(sc * 2.4f), h = (int)(sc * 1.1f); if (w < 10) return;
+              draw_rect(sx - w/2, sy - h/2, w, h, 0xCC1111); draw_rect(sx - w/3, sy - h, (w*2)/3, h/2, 0x222222);
+              draw_rect(sx - w/2 + 4, sy + h/2 - 4, w/4, h/3, 0x111111); draw_rect(sx + w/4 - 4, sy + h/2 - 4, w/4, h/3, 0x111111);
+          }
+          void reset_enemies() { for (int i = 0; i < MAX_ENEMIES; i++) { enemies[i].x = (rand() % 120) - 60.0f; enemies[i].z = (rand() % 120) - 60.0f; enemies[i].hp = 100; enemies[i].active = 1; } }
+          void fire_weapon() {
+              for (int i = 0; i < MAX_BULLETS; i++) {
+                  if (!bullets[i].active) {
+                      bullets[i].active = 1; bullets[i].x = p1.x; bullets[i].y = 1.4f; bullets[i].z = p1.z;
+                      float spd = (p1.weapon == 2) ? 1.8f : 3.2f;
+                      bullets[i].vx = sinf(p1.angle) * spd; bullets[i].vz = cosf(p1.angle) * spd; bullets[i].type = p1.weapon; break;
+                  }
+              }
+          }
+          void render_menu() {
+              draw_rect(0, 0, fb_width, fb_height, 0x12161F);
+              draw_rect(fb_width/2 - 300, 80, 600, 90, 0xE63946); draw_rect(fb_width/2 - 290, 90, 580, 70, 0x1D3557);
+              for (int i = 0; i < 3; i++) {
+                  u32 box_col = (menu_selection == i) ? 0xF4A261 : 0x2A9D8F; int y_pos = 240 + i * 110;
+                  draw_rect(fb_width/2 - 220, y_pos, 440, 75, box_col);
+                  if (menu_selection == i) draw_rect(fb_width/2 - 250, y_pos + 20, 20, 35, 0xFFFFFF);
+                  if (i == 1) draw_rect(fb_width/2 + 140, y_pos + 15, 60, 45, (current_map == 0) ? 0x555555 : (current_map == 1 ? 0xD4A373 : 0x2B9348));
+                  if (i == 2) draw_rect(fb_width/2 + 140, y_pos + 25, 60, 25, (p1.weapon == 0) ? 0xCCCCCC : (p1.weapon == 1 ? 0x111111 : 0x386641));
+              }
+          }
+          void render_game(float time_tick) {
+              u32 sky_col = 0x87CEEB, ground_col = 0x3A3A3A, wall_col = 0x6C757D;
+              if (current_map == 1) { sky_col = 0xFDB813; ground_col = 0xE09F3E; wall_col = 0x9E2A2B; }
+￼Enter
